@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import json
 import sqlite3
 from typing import Optional
 
@@ -13,6 +14,8 @@ from gypsum_kettle.kiln_registry.contracts import (
     KilnRuleVersion,
     OptimisticLockError,
     QuarantineShardRecord,
+    SteamStepRecord,
+    ThermalAccumSnapshot,
     VersionNotFoundError,
 )
 from gypsum_kettle.kiln_registry.registry_wal import KilnWalConnection, compute_checkpoint_digest
@@ -40,13 +43,13 @@ class KilnRegistryService:
             if activate:
                 conn.execute("UPDATE kiln_rule_versions SET status='SUPERSEDED' WHERE kettle_id=? AND status='ACTIVE'", (rule.kettle_id,))
             conn.execute(
-                "INSERT INTO kiln_rule_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO kiln_rule_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (rule.version_id, rule.kettle_id, rule.target_temp_c, rule.temp_span_c, rule.target_airflow_kpa,
                  rule.airflow_span_kpa, rule.base_steam_bar, rule.drift_limit_pct, rule.anhydrite_cap_pct, status, seq),
             )
             if activate:
                 self._bind_checkpoint(conn, rule.kettle_id, rule.version_id, rule.base_steam_bar)
-        return self.get_rule_version(rule.version_id)
+        return self.get_rule_version(rule.version_id, rule.kettle_id)
 
     def _bind_checkpoint(self, conn: sqlite3.Connection, kettle_id: str, version_id: str, base_steam_bar: float) -> None:
         row = conn.execute("SELECT revision, step_count, purity_ema FROM kiln_checkpoints WHERE kettle_id=?", (kettle_id,)).fetchone()
@@ -64,15 +67,20 @@ class KilnRegistryService:
             (version_id, new_rev, str(steam), digest, kettle_id),
         )
 
-    def get_rule_version(self, version_id: str) -> KilnRuleVersion:
-        row = self._wal.connection.execute("SELECT * FROM kiln_rule_versions WHERE version_id=?", (version_id,)).fetchone()
+    def get_rule_version(self, version_id: str, kettle_id: Optional[str] = None) -> KilnRuleVersion:
+        if kettle_id is None:
+            row = self._wal.connection.execute(
+                "SELECT * FROM kiln_rule_versions WHERE version_id=? ORDER BY created_seq DESC LIMIT 1",
+                (version_id,),
+            ).fetchone()
+        else:
+            row = self._wal.connection.execute(
+                "SELECT * FROM kiln_rule_versions WHERE version_id=? AND kettle_id=?",
+                (version_id, kettle_id),
+            ).fetchone()
         if row is None:
             raise VersionNotFoundError(f"Unknown kiln rule version: {version_id}")
-        return KilnRuleVersion(
-            str(row["version_id"]), str(row["kettle_id"]), float(row["target_temp_c"]), float(row["temp_span_c"]),
-            float(row["target_airflow_kpa"]), float(row["airflow_span_kpa"]), float(row["base_steam_bar"]),
-            float(row["drift_limit_pct"]), float(row["anhydrite_cap_pct"]), str(row["status"]), int(row["created_seq"]),
-        )
+        return self._to_rule(row)
 
     def get_active_rule(self, kettle_id: str) -> KilnRuleVersion:
         row = self._wal.connection.execute(
@@ -81,19 +89,19 @@ class KilnRegistryService:
         ).fetchone()
         if row is None:
             raise VersionNotFoundError(f"No active kiln rule version for kettle {kettle_id}")
-        return self.get_rule_version(str(row["version_id"]))
+        return self.get_rule_version(str(row["version_id"]), kettle_id)
 
     def rollback_rule_version(self, kettle_id: str, target_version_id: str) -> KilnRuleVersion:
         """Atomically roll back active rule to target_version_id and advance checkpoint revision."""
-        target = self.get_rule_version(target_version_id)
+        target = self.get_rule_version(target_version_id, kettle_id)
         if target.kettle_id != kettle_id:
             raise VersionNotFoundError(f"Version {target_version_id} does not belong to {kettle_id}")
         conn = self._wal.connection
         with conn:
             conn.execute("UPDATE kiln_rule_versions SET status='ROLLED_BACK' WHERE kettle_id=? AND status='ACTIVE' AND version_id!=?", (kettle_id, target_version_id))
-            conn.execute("UPDATE kiln_rule_versions SET status='ACTIVE' WHERE version_id=?", (target_version_id,))
+            conn.execute("UPDATE kiln_rule_versions SET status='ACTIVE' WHERE version_id=? AND kettle_id=?", (target_version_id, kettle_id))
             self._bind_checkpoint(conn, kettle_id, target.version_id, target.base_steam_bar)
-        return self.get_rule_version(target_version_id)
+        return self.get_rule_version(target_version_id, kettle_id)
 
     def record_batch_commit(self, record: BatchCommitRecord) -> tuple[BatchCommitRecord, bool]:
         """Persist a batch commit idempotently. Returns (record, created_new)."""
@@ -172,6 +180,137 @@ class KilnRegistryService:
         sql = "SELECT * FROM quarantine_shards WHERE kettle_id=?" + (" AND calcine_lot=?" if calcine_lot else "") + " ORDER BY created_seq ASC"
         params = (kettle_id, calcine_lot) if calcine_lot else (kettle_id,)
         return [self._to_quarantine(r) for r in self._wal.connection.execute(sql, params).fetchall()]
+
+    def save_thermal_accum_snapshot(self, snapshot: ThermalAccumSnapshot) -> ThermalAccumSnapshot:
+        """Upsert the durable in-flight thermal accumulator snapshot for one kettle."""
+        conn = self._wal.connection
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO thermal_accum_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    snapshot.kettle_id, snapshot.version_id, snapshot.microbatch_steps,
+                    snapshot.target_accum_steps, str(snapshot.accum_thermal_err),
+                    str(snapshot.accum_purity_weighted), str(snapshot.accum_feed_weight),
+                    json.dumps(list(snapshot.pending_lots), ensure_ascii=False),
+                    snapshot.gap_cycles, str(snapshot.last_valid_feed_tph),
+                    str(snapshot.current_feed_tph), snapshot.digest,
+                ),
+            )
+        return snapshot
+
+    def get_thermal_accum_snapshot(self, kettle_id: str) -> Optional[ThermalAccumSnapshot]:
+        """Load the persisted accumulator snapshot for a kettle, if one exists."""
+        row = self._wal.connection.execute(
+            "SELECT * FROM thermal_accum_snapshots WHERE kettle_id=?", (kettle_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return ThermalAccumSnapshot(
+            str(row["kettle_id"]), str(row["version_id"]), int(row["microbatch_steps"]),
+            int(row["target_accum_steps"]), Decimal(str(row["accum_thermal_err"])),
+            Decimal(str(row["accum_purity_weighted"])), Decimal(str(row["accum_feed_weight"])),
+            tuple(json.loads(str(row["pending_lots"]))), int(row["gap_cycles"]),
+            Decimal(str(row["last_valid_feed_tph"])), Decimal(str(row["current_feed_tph"])),
+            str(row["digest"]),
+        )
+
+    def clear_thermal_accum_snapshot(self, kettle_id: str) -> None:
+        """Remove the accumulator snapshot after its thermal load has been fully committed."""
+        with self._wal.connection:
+            self._wal.connection.execute(
+                "DELETE FROM thermal_accum_snapshots WHERE kettle_id=?", (kettle_id,)
+            )
+
+    def record_steam_step(self, record: SteamStepRecord) -> SteamStepRecord:
+        """Append an immutable steam pressure adjustment row to the durable step ledger."""
+        conn = self._wal.connection
+        with conn:
+            conn.execute(
+                "INSERT INTO steam_step_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    record.kettle_id, record.step_index, record.version_id, record.revision,
+                    str(record.mean_thermal_err_pct), str(record.clipped_delta_bar),
+                    str(record.decay_factor), str(record.previous_steam_bar), str(record.next_steam_bar),
+                    str(record.updated_purity_ema),
+                    json.dumps(list(record.pending_lots), ensure_ascii=False), record.trigger, record.digest,
+                ),
+            )
+        return record
+
+    def list_steam_steps(self, kettle_id: str) -> list[SteamStepRecord]:
+        """Return the committed steam adjustment ledger for one kettle in step order."""
+        rows = self._wal.connection.execute(
+            "SELECT * FROM steam_step_records WHERE kettle_id=? ORDER BY step_index ASC", (kettle_id,)
+        ).fetchall()
+        return [
+            SteamStepRecord(
+                str(r["kettle_id"]), int(r["step_index"]), str(r["version_id"]), int(r["revision"]),
+                Decimal(str(r["mean_thermal_err_pct"])), Decimal(str(r["clipped_delta_bar"])),
+                Decimal(str(r["decay_factor"])), Decimal(str(r["previous_steam_bar"])),
+                Decimal(str(r["next_steam_bar"])), Decimal(str(r["updated_purity_ema"])),
+                tuple(json.loads(str(r["pending_lots"]))), str(r["trigger"]), str(r["digest"]),
+            )
+            for r in rows
+        ]
+
+    def commit_checkpoint_with_step(
+        self,
+        kettle_id: str,
+        version_id: str,
+        expected_revision: int,
+        step_count: int,
+        steam_target_bar: Decimal,
+        purity_ema: Decimal,
+        step_record: SteamStepRecord,
+        snapshot: Optional[ThermalAccumSnapshot] = None,
+    ) -> KilnCheckpoint:
+        """Atomically CAS the checkpoint, append the step ledger row, and refresh the snapshot."""
+        next_rev = expected_revision + 1
+        digest = compute_checkpoint_digest(
+            [kettle_id, version_id, str(next_rev), str(step_count), str(steam_target_bar), str(purity_ema)]
+        )
+        conn = self._wal.connection
+        with conn:
+            cur = conn.execute(
+                "UPDATE kiln_checkpoints SET version_id=?, revision=?, step_count=?, thermal_load_acc='0', "
+                "steam_target_bar=?, purity_ema=?, digest=? WHERE kettle_id=? AND revision=?",
+                (version_id, next_rev, step_count, str(steam_target_bar), str(purity_ema), digest, kettle_id, expected_revision),
+            )
+            if cur.rowcount != 1:
+                raise OptimisticLockError(f"Checkpoint revision mismatch for {kettle_id}: expected {expected_revision}")
+            conn.execute(
+                "INSERT INTO steam_step_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    step_record.kettle_id, step_record.step_index, step_record.version_id, next_rev,
+                    str(step_record.mean_thermal_err_pct), str(step_record.clipped_delta_bar),
+                    str(step_record.decay_factor), str(step_record.previous_steam_bar), str(step_record.next_steam_bar),
+                    str(step_record.updated_purity_ema),
+                    json.dumps(list(step_record.pending_lots), ensure_ascii=False), step_record.trigger,
+                    step_record.digest,
+                ),
+            )
+            conn.execute("DELETE FROM thermal_accum_snapshots WHERE kettle_id=?", (kettle_id,))
+            if snapshot is not None:
+                conn.execute(
+                    "INSERT INTO thermal_accum_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        snapshot.kettle_id, snapshot.version_id, snapshot.microbatch_steps,
+                        snapshot.target_accum_steps, str(snapshot.accum_thermal_err),
+                        str(snapshot.accum_purity_weighted), str(snapshot.accum_feed_weight),
+                        json.dumps(list(snapshot.pending_lots), ensure_ascii=False),
+                        snapshot.gap_cycles, str(snapshot.last_valid_feed_tph),
+                        str(snapshot.current_feed_tph), snapshot.digest,
+                    ),
+                )
+        return self.get_checkpoint(kettle_id)
+
+    @staticmethod
+    def _to_rule(row: sqlite3.Row) -> KilnRuleVersion:
+        return KilnRuleVersion(
+            str(row["version_id"]), str(row["kettle_id"]), float(row["target_temp_c"]), float(row["temp_span_c"]),
+            float(row["target_airflow_kpa"]), float(row["airflow_span_kpa"]), float(row["base_steam_bar"]),
+            float(row["drift_limit_pct"]), float(row["anhydrite_cap_pct"]), str(row["status"]), int(row["created_seq"]),
+        )
 
     @staticmethod
     def _to_commit(r: sqlite3.Row) -> BatchCommitRecord:

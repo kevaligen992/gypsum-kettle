@@ -89,3 +89,50 @@ class QuarantineShardRecord(_LedgerModel):
     anhydrite_pct: Decimal
     weight_factor: Decimal
     created_seq: int = 0
+
+
+@dataclass(frozen=True)
+class SteamStepRecord(_LedgerModel):
+    """Immutable audit row for one committed steam pressure adjustment decision."""
+
+    kettle_id: str
+    step_index: int
+    version_id: str
+    revision: int
+    mean_thermal_err_pct: Decimal
+    clipped_delta_bar: Decimal
+    decay_factor: Decimal
+    previous_steam_bar: Decimal
+    next_steam_bar: Decimal
+    updated_purity_ema: Decimal
+    pending_lots: tuple[str, ...]
+    trigger: str
+    digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        data["pending_lots"] = list(self.pending_lots)
+        return data
+
+
+@dataclass(frozen=True)
+class ThermalAccumSnapshot(_LedgerModel):
+    """Durable, version-bound snapshot of an in-flight microbatch thermal accumulator."""
+
+    kettle_id: str
+    version_id: str
+    microbatch_steps: int
+    target_accum_steps: int
+    accum_thermal_err: Decimal
+    accum_purity_weighted: Decimal
+    accum_feed_weight: Decimal
+    pending_lots: tuple[str, ...]
+    gap_cycles: int
+    last_valid_feed_tph: Decimal
+    current_feed_tph: Decimal
+    digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        data["pending_lots"] = list(self.pending_lots)
+        return data

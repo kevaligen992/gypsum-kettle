@@ -8,6 +8,8 @@ from gypsum_kettle.kiln_registry.contracts import (
     OptimisticLockError,
     QuarantineShardRecord,
     RegistryError,
+    SteamStepRecord,
+    ThermalAccumSnapshot,
     VersionNotFoundError,
 )
 from gypsum_kettle.kiln_registry.service import KilnRegistryService
@@ -21,5 +23,7 @@ __all__ = [
     "OptimisticLockError",
     "QuarantineShardRecord",
     "RegistryError",
+    "SteamStepRecord",
+    "ThermalAccumSnapshot",
     "VersionNotFoundError",
 ]

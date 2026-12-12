@@ -47,6 +47,7 @@ class AlignedChamberSample:
     hemihydrate_est_pct: Decimal
     anhydrite_pct: Decimal
     feed_weight: Decimal
+    steam_bar_est: Decimal = Decimal("0")
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)

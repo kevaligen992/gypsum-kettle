@@ -8,6 +8,7 @@ from typing import Mapping, Optional, Sequence
 
 from gypsum_kettle.calcine_merge.contracts import (
     ChamberPurityBreakdown,
+    LotMismatchError,
     MergeCompatibilityError,
     PartialBedAggregate,
     ReducedPurityReport,
@@ -19,18 +20,22 @@ DECIMAL_PREC = 28
 VARIANCE_SHIFT = Decimal("90.0")
 REPORT_QUANT = Decimal("0.0000000001")
 FEED_QUANT = Decimal("0.000001")
+STEAM_QUANT = Decimal("0.000001")
 
 
 def _compute_digest(
     kettle_id: str, rule_version: str, keys: Sequence[str],
-    weighted_purity: Decimal, weighted_anhydrite: Decimal, total_weight: Decimal,
+    weighted_purity: Decimal, weighted_anhydrite: Decimal, weighted_steam: Decimal, total_weight: Decimal,
 ) -> str:
     hasher = hashlib.sha256()
     hasher.update(f"{kettle_id}|{rule_version}|".encode("utf-8"))
     for key in keys:
         hasher.update(key.encode("utf-8"))
         hasher.update(b",")
-    hasher.update(f"|{weighted_purity.normalize()}|{weighted_anhydrite.normalize()}|{total_weight.normalize()}".encode("utf-8"))
+    hasher.update(
+        f"|{weighted_purity.normalize()}|{weighted_anhydrite.normalize()}|"
+        f"{weighted_steam.normalize()}|{total_weight.normalize()}".encode("utf-8")
+    )
     return hasher.hexdigest()[:20]
 
 
@@ -44,7 +49,7 @@ def reduce_aligned_batch(
     )
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
-        w_purity, w_anhydrite, w_shifted, w_shifted_sq, w_total = (Decimal("0"),) * 5
+        w_purity, w_anhydrite, w_steam, w_shifted, w_shifted_sq, w_total = (Decimal("0"),) * 6
         keys: list[str] = []
         for sample in active_samples:
             factor = Decimal("1") if chamber_weights is None else chamber_weights.get(sample.chamber_id, Decimal("1"))
@@ -54,16 +59,19 @@ def reduce_aligned_batch(
             shifted = sample.hemihydrate_est_pct - VARIANCE_SHIFT
             w_purity += eff_w * sample.hemihydrate_est_pct
             w_anhydrite += eff_w * sample.anhydrite_pct
+            w_steam += eff_w * sample.steam_bar_est
             w_shifted += eff_w * shifted
             w_shifted_sq += eff_w * shifted * shifted
             w_total += eff_w
             keys.append(sample.canonical_key)
 
     sorted_keys = tuple(sorted(keys))
-    digest = _compute_digest(batch.kettle_id, batch.rule_version, sorted_keys, w_purity, w_anhydrite, w_total)
+    digest = _compute_digest(
+        batch.kettle_id, batch.rule_version, sorted_keys, w_purity, w_anhydrite, w_steam, w_total
+    )
     return PartialBedAggregate(
         batch.calcine_lot, batch.kettle_id, batch.rule_version, len(sorted_keys),
-        batch.padding_count, batch.choked_count, w_purity, w_anhydrite, w_shifted, w_shifted_sq,
+        batch.padding_count, batch.choked_count, w_purity, w_anhydrite, w_steam, w_shifted, w_shifted_sq,
         w_total, sorted_keys, digest,
     )
 
@@ -73,7 +81,7 @@ def merge_partial_sequence(partials: Sequence[PartialBedAggregate]) -> PartialBe
     if not partials:
         raise MergeCompatibilityError("Cannot merge an empty sequence of partial aggregates")
     first = partials[0]
-    w_purity, w_anhydrite, w_shifted, w_shifted_sq, w_total = (Decimal("0"),) * 5
+    w_purity, w_anhydrite, w_steam, w_shifted, w_shifted_sq, w_total = (Decimal("0"),) * 6
     active_count = padding_ignored = choked_ignored = 0
     all_keys: list[str] = []
     with localcontext() as ctx:
@@ -83,8 +91,14 @@ def merge_partial_sequence(partials: Sequence[PartialBedAggregate]) -> PartialBe
                 raise VersionMismatchError(f"Cannot merge across versions: {first.rule_version} vs {item.rule_version}")
             if item.kettle_id != first.kettle_id:
                 raise MergeCompatibilityError(f"Kettle mismatch: {first.kettle_id} vs {item.kettle_id}")
+            if item.calcine_lot != first.calcine_lot:
+                raise LotMismatchError(
+                    f"Cannot merge partial aggregates across calcine lots: {first.calcine_lot} vs {item.calcine_lot} "
+                    f"(kettle {first.kettle_id})"
+                )
             w_purity += item.weighted_purity_num
             w_anhydrite += item.weighted_anhydrite_num
+            w_steam += item.weighted_steam_num
             w_shifted += item.weighted_shifted_sum
             w_shifted_sq += item.weighted_shifted_sq_sum
             w_total += item.total_feed_weight
@@ -93,10 +107,12 @@ def merge_partial_sequence(partials: Sequence[PartialBedAggregate]) -> PartialBe
             choked_ignored += item.choked_ignored
             all_keys.extend(item.canonical_keys)
     merged_keys = tuple(sorted(all_keys))
-    digest = _compute_digest(first.kettle_id, first.rule_version, merged_keys, w_purity, w_anhydrite, w_total)
+    digest = _compute_digest(
+        first.kettle_id, first.rule_version, merged_keys, w_purity, w_anhydrite, w_steam, w_total
+    )
     return PartialBedAggregate(
         first.calcine_lot, first.kettle_id, first.rule_version, active_count, padding_ignored, choked_ignored,
-        w_purity, w_anhydrite, w_shifted, w_shifted_sq, w_total, merged_keys, digest,
+        w_purity, w_anhydrite, w_steam, w_shifted, w_shifted_sq, w_total, merged_keys, digest,
     )
 
 
@@ -113,19 +129,21 @@ def finalize_partial_aggregate(
         zero = Decimal("0").quantize(REPORT_QUANT)
         return ReducedPurityReport(
             agg.calcine_lot, agg.kettle_id, agg.rule_version, 0, agg.padding_ignored, agg.choked_ignored,
-            zero, zero, zero, Decimal("0").quantize(FEED_QUANT), agg.digest, tuple(breakdowns),
+            zero, zero, zero, Decimal("0").quantize(FEED_QUANT), agg.digest, Decimal("0").quantize(STEAM_QUANT),
+            tuple(breakdowns),
         )
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
         purity = (agg.weighted_purity_num / agg.total_feed_weight).quantize(REPORT_QUANT, rounding=ROUND_HALF_EVEN)
         anhydrite = (agg.weighted_anhydrite_num / agg.total_feed_weight).quantize(REPORT_QUANT, rounding=ROUND_HALF_EVEN)
+        steam = (agg.weighted_steam_num / agg.total_feed_weight).quantize(STEAM_QUANT, rounding=ROUND_HALF_EVEN)
         mean_shifted = agg.weighted_shifted_sum / agg.total_feed_weight
         var_dec = (agg.weighted_shifted_sq_sum / agg.total_feed_weight) - (mean_shifted * mean_shifted)
         std_dec = Decimal("0").quantize(REPORT_QUANT) if var_dec <= Decimal("0") else var_dec.sqrt().quantize(REPORT_QUANT, rounding=ROUND_HALF_EVEN)
         feed_tph = agg.total_feed_weight.quantize(FEED_QUANT, rounding=ROUND_HALF_EVEN)
     return ReducedPurityReport(
         agg.calcine_lot, agg.kettle_id, agg.rule_version, agg.active_count, agg.padding_ignored,
-        agg.choked_ignored, purity, anhydrite, std_dec, feed_tph, agg.digest, tuple(breakdowns),
+        agg.choked_ignored, purity, anhydrite, std_dec, feed_tph, agg.digest, steam, tuple(breakdowns),
     )
 
 

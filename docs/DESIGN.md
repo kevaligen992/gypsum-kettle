@@ -54,6 +54,18 @@ kiln_registry (账本/版本/检查点)         stucco_feeder (风室分片/填�
 - `steam_scheduler` 将多个微批的纯度误差按投料权重精确累积至设定步数后统一执行一次蒸汽压力调节，调节量经最大步长裁剪与衰减系数约束，并通过乐观锁修订号写入 `kiln_registry`。
 - `phase_warden` 识别无水相超标风室并写入隔离表，对过烧分片执行降权或零权剔除；当离线复检触发迟到批次撤回或参数版本回滚时，自动作废受影响批次并清空脏微批累积缓存，阻断旧版本批次继续污染激活检查点。
 
+### 3.5 煅烧批边界与蒸汽设定确定性对齐（`calcine_merge`）
+- 归约在版本与锅号校验之外新增 `calcine_lot` 边界：分片聚合态仅能在同一 `(kettle_id, calcine_lot, rule_version)` 内结合，混批立即抛出 `LotMismatchError`，使堵料补报、乱序分片收齐后的结果与整批直报严格一致。
+- 对齐阶段以与投料量相同的量化精度保留每槽蒸汽设定 `steam_bar_est`，归约内核新增加权蒸汽分子 `weighted_steam_num`，最终 `steam_bar` 为投料加权均值；空槽/堵料零贡献，且加权蒸汽分子进入规范摘要，五态执行路径的蒸汽设定与指纹完全一致。
+
+### 3.6 中断恢复快照与不可变调压流水（`steam_scheduler` × `kiln_registry`）
+- 每个有效/缺报周期都将在途累积器以 `ThermalAccumSnapshot` 原子 upsert 到 `thermal_accum_snapshots`，摘要覆盖全部字段；重启时 `recover_accumulator` 校验摘要后无缝接续半炉热负荷，绑定非激活版本的快照判脏丢弃。
+- 调压通过 `commit_checkpoint_with_step` 在单事务内完成检查点 CAS、`steam_step_records` 流水追加与快照刷新，保证检查点与调压账同生共死；恢复后重放的每条 `SteamStepRecord` 与连续运行逐字段一致。
+
+### 3.7 系统裁定的提前调压闸门（`steam_scheduler.early_arbiter`）
+- 是否提前调压由 `adjudicate_early_adjust` 依据 `EarlyAdjustPolicy` 裁定：投料基线 `last_valid_feed_tph`（上一有效周期）与当前投料率 `current_feed_tph` 的相对跳变超过 `feed_shock_ratio` 且无未决缺报才放行。
+- 缺报经 `record_missing_cycle` 仅累加 `gap_cycles`，不推进投料基线、不计微批步数；闸门在缺报未齐时返回 `BLOCKED_GAP`，显式提前请求映射为 `EarlyAdjustBlockedError`，从机制上避免缺报触发阀门震荡，同时保证湿料突变不被"等齐才调"拖延控温。
+
 ## 4. 二阶段扩展预留（Roadmap Hooks）
 
 当前版本聚焦单机多风室流态炒锅的确定性聚合与本地 WAL 账本，后续阶段可沿以下边界平滑扩展而无需修改现有公开契约：

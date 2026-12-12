@@ -31,6 +31,15 @@
    - 相同 `commit_key` 但 `payload_digest` 冲突的提交必须拒绝并抛出冲突异常。
    - 检查点更新必须携带 `expected_revision`；过期修订号更新必须失败且不得修改持久化状态。
 6. **版本回滚与脏缓存隔离**：回滚炒锅参数版本后，原有版本下尚未提交的微批热负荷累积器必须拒绝继续叠加，携带旧 `rule_version` 的新进批次必须被拦截，确保激活检查点不被脏数据污染。
+7. **煅烧批边界与蒸汽设定对齐**：
+   - 仅允许合并同一 `(kettle_id, calcine_lot, rule_version)` 的分片聚合态；不同 `calcine_lot`（同锅混批）抛出 `LotMismatchError`，不同锅即使批名相同也禁止合并，从源头杜绝分风室分片静默串批。
+   - `ReducedPurityReport.steam_bar` 为有效样本按投料量加权的蒸汽设定均值，空槽与堵料槽位贡献严格为 `0`；分风室分片收齐、乱序到达与整批直报三条路径产出的纯度、无水相、标准差与蒸汽设定必须完全一致，并共同进入 `canonical_digest`。
+   - HTTP 提交以路径级 `kettle_id` 为权威值并强制戳记到每条探头记录，缺失锅号的负载不会被错误归入默认炒锅账本。
+8. **中断恢复与调压流水一致性**：在途微批热负荷累积器（含投料基线、当前投料率、缺报周期计数、待决批名）在每个周期原子快照至 `thermal_accum_snapshots`；每次蒸汽调压以不可变流水写入 `steam_step_records`。进程重启后经摘要校验恢复半炉热负荷，恢复后调压记录（步号、触发类型、裁剪量、衰减、目标压力、EMA）与连续运行逐条一致；绑定到已回滚版本的快照按脏数据丢弃。
+9. **系统裁定的提前调压**：是否允许在收齐微批配额前提前调压由系统策略 `EarlyAdjustPolicy` 裁定，调用方无权强制：
+   - 湿料投料率相对上一有效周期的跳变达到 `feed_shock_ratio`（默认 25%）且无未决缺报时，允许提前调压（触发类型 `EARLY_WET_FEED_SHOCK`），以及时控温；
+   - 存在未决缺报（`gap_cycles>0`）、投料变化低于阈值、或尚无基线时一律抑制提前动作（`BLOCKED_GAP`/`BLOCKED_STABLE`/`BLOCKED_NO_BASELINE`），显式提前请求被驳回时抛出 `EarlyAdjustBlockedError`（HTTP 409），避免阀门反复动作；
+   - 缺报周期不推进投料基线、不计入微批步数；收齐配额后的常规调压触发类型为 `FULL_ACCUM`，操作员强制动作为 `FORCED`。
 
 ## 3. SQLite WAL 持久化表结构
 
@@ -40,6 +49,10 @@
 | `calcine_batch_commits` | `commit_key` PK | 记录批次幂等提交摘要、纯度结果及撤回状态（`COMMITTED` / `RETRACTED`） |
 | `kiln_checkpoints` | `kettle_id` PK + `revision` 乐观锁 | 维护激活版本下最新修订号、热负荷累积基准、蒸汽目标压力与纯度指数均线 |
 | `quarantine_shards` | `quarantine_id` PK | 持久化过烧无水相风室隔离明细、降权系数与原因 |
+| `thermal_accum_snapshots` | `kettle_id` PK | 在途微批热负荷累积器恢复快照（热负荷、投料基线/当前值、缺报计数、待决批名与完整性摘要） |
+| `steam_step_records` | `(kettle_id, step_index)` 复合 PK | 不可变蒸汽调压流水（触发类型、裁剪量、衰减、前后压力、EMA、待决批名、摘要） |
+
+> `kiln_rule_versions` 采用 `(version_id, kettle_id)` 复合主键，使多台炒锅可各自持有同名版本号（如各自的 `v1`）而互不冲突。
 
 ## 4. 命令行与 HTTP 接口契约
 

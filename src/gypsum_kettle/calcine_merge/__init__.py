@@ -2,6 +2,7 @@
 
 from gypsum_kettle.calcine_merge.contracts import (
     ChamberPurityBreakdown,
+    LotMismatchError,
     MergeCompatibilityError,
     PartialBedAggregate,
     ReducedPurityReport,
@@ -12,6 +13,7 @@ from gypsum_kettle.calcine_merge.service import CalcineMergeService
 __all__ = [
     "CalcineMergeService",
     "ChamberPurityBreakdown",
+    "LotMismatchError",
     "MergeCompatibilityError",
     "PartialBedAggregate",
     "ReducedPurityReport",

@@ -9,11 +9,12 @@ from typing import Iterable
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kiln_rule_versions (
-    version_id TEXT PRIMARY KEY, kettle_id TEXT NOT NULL,
+    version_id TEXT NOT NULL, kettle_id TEXT NOT NULL,
     target_temp_c REAL NOT NULL, temp_span_c REAL NOT NULL,
     target_airflow_kpa REAL NOT NULL, airflow_span_kpa REAL NOT NULL,
     base_steam_bar REAL NOT NULL, drift_limit_pct REAL NOT NULL,
-    anhydrite_cap_pct REAL NOT NULL, status TEXT NOT NULL, created_seq INTEGER NOT NULL
+    anhydrite_cap_pct REAL NOT NULL, status TEXT NOT NULL, created_seq INTEGER NOT NULL,
+    PRIMARY KEY (version_id, kettle_id)
 );
 CREATE INDEX IF NOT EXISTS idx_rule_kettle_status ON kiln_rule_versions(kettle_id, status);
 CREATE TABLE IF NOT EXISTS calcine_batch_commits (
@@ -34,6 +35,21 @@ CREATE TABLE IF NOT EXISTS quarantine_shards (
     anhydrite_pct TEXT NOT NULL, weight_factor TEXT NOT NULL, created_seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_kettle_lot ON quarantine_shards(kettle_id, calcine_lot);
+CREATE TABLE IF NOT EXISTS thermal_accum_snapshots (
+    kettle_id TEXT PRIMARY KEY, version_id TEXT NOT NULL, microbatch_steps INTEGER NOT NULL,
+    target_accum_steps INTEGER NOT NULL, accum_thermal_err TEXT NOT NULL,
+    accum_purity_weighted TEXT NOT NULL, accum_feed_weight TEXT NOT NULL,
+    pending_lots TEXT NOT NULL, gap_cycles INTEGER NOT NULL, last_valid_feed_tph TEXT NOT NULL,
+    current_feed_tph TEXT NOT NULL, digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steam_step_records (
+    kettle_id TEXT NOT NULL, step_index INTEGER NOT NULL, version_id TEXT NOT NULL,
+    revision INTEGER NOT NULL, mean_thermal_err_pct TEXT NOT NULL, clipped_delta_bar TEXT NOT NULL,
+    decay_factor TEXT NOT NULL, previous_steam_bar TEXT NOT NULL, next_steam_bar TEXT NOT NULL,
+    updated_purity_ema TEXT NOT NULL, pending_lots TEXT NOT NULL, trigger TEXT NOT NULL,
+    digest TEXT NOT NULL, PRIMARY KEY (kettle_id, step_index)
+);
+CREATE INDEX IF NOT EXISTS idx_steam_steps_kettle ON steam_step_records(kettle_id, step_index);
 """
 
 

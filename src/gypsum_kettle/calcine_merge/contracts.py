@@ -15,6 +15,10 @@ class VersionMismatchError(MergeCompatibilityError):
     """Raised when partial aggregates from different rule versions are combined."""
 
 
+class LotMismatchError(MergeCompatibilityError):
+    """Raised when partial aggregates carrying different calcine_lot ids are combined."""
+
+
 def _export_dict(obj: Any) -> dict[str, Any]:
     raw = asdict(obj)
     return {k: (float(v) if isinstance(v, Decimal) else v) for k, v in raw.items()}
@@ -32,6 +36,7 @@ class PartialBedAggregate:
     choked_ignored: int
     weighted_purity_num: Decimal
     weighted_anhydrite_num: Decimal
+    weighted_steam_num: Decimal
     weighted_shifted_sum: Decimal
     weighted_shifted_sq_sum: Decimal
     total_feed_weight: Decimal
@@ -71,6 +76,7 @@ class ReducedPurityReport:
     purity_std_pct: Decimal
     total_feed_tph: Decimal
     canonical_digest: str
+    steam_bar: Decimal = Decimal("0")
     chamber_breakdowns: tuple[ChamberPurityBreakdown, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,6 +91,7 @@ class ReducedPurityReport:
             "anhydrite_pct": float(self.anhydrite_pct),
             "purity_std_pct": float(self.purity_std_pct),
             "total_feed_tph": float(self.total_feed_tph),
+            "steam_bar": float(self.steam_bar),
             "canonical_digest": self.canonical_digest,
             "chamber_breakdowns": [c.to_dict() for c in self.chamber_breakdowns],
         }

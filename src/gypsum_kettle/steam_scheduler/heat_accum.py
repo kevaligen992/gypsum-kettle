@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+import hashlib
 import math
 
 from gypsum_kettle.calcine_merge.contracts import ReducedPurityReport
@@ -17,6 +18,29 @@ BAR_QUANT = Decimal("0.000001")
 PCT_QUANT = Decimal("0.000001")
 
 
+def compute_accum_snapshot_digest(state: ThermalAccumState) -> str:
+    """Deterministic integrity digest over every durable field of an accumulator snapshot."""
+    hasher = hashlib.sha256()
+    hasher.update(
+        "|".join(
+            (
+                state.kettle_id,
+                state.rule_version,
+                str(state.microbatch_steps),
+                str(state.target_accum_steps),
+                str(state.accum_thermal_err),
+                str(state.accum_purity_weighted),
+                str(state.accum_feed_weight),
+                ",".join(state.pending_lots),
+                str(state.gap_cycles),
+                str(state.last_valid_feed_tph),
+                str(state.current_feed_tph),
+            )
+        ).encode("utf-8")
+    )
+    return hasher.hexdigest()[:16]
+
+
 def init_empty_accum(kettle_id: str, rule_version: str, target_accum_steps: int) -> ThermalAccumState:
     """Create a fresh thermal load accumulator bound to a single rule version."""
     return ThermalAccumState(
@@ -28,6 +52,26 @@ def init_empty_accum(kettle_id: str, rule_version: str, target_accum_steps: int)
         accum_purity_weighted=Decimal("0"),
         accum_feed_weight=Decimal("0"),
         pending_lots=(),
+        gap_cycles=0,
+        last_valid_feed_tph=Decimal("0"),
+        current_feed_tph=Decimal("0"),
+    )
+
+
+def mark_gap_cycle(state: ThermalAccumState) -> ThermalAccumState:
+    """Record a missing/empty report cycle without advancing feed baselines or thermal totals."""
+    return ThermalAccumState(
+        kettle_id=state.kettle_id,
+        rule_version=state.rule_version,
+        microbatch_steps=state.microbatch_steps,
+        target_accum_steps=state.target_accum_steps,
+        accum_thermal_err=state.accum_thermal_err,
+        accum_purity_weighted=state.accum_purity_weighted,
+        accum_feed_weight=state.accum_feed_weight,
+        pending_lots=state.pending_lots,
+        gap_cycles=state.gap_cycles + 1,
+        last_valid_feed_tph=state.last_valid_feed_tph,
+        current_feed_tph=state.current_feed_tph,
     )
 
 
@@ -53,6 +97,10 @@ def accumulate_report(
         new_purity_w = state.accum_purity_weighted + (report.hemihydrate_pct * report.total_feed_tph)
         new_weight = state.accum_feed_weight + report.total_feed_tph
 
+    # A valid report clears pending gaps. The pre-shock baseline is the previous valid cycle's
+    # feed rate (retained on the first cycle as zero until a reference exists); current_feed_tph
+    # always mirrors the just-observed rate for early-adjustment arbitration.
+    previous_baseline = state.current_feed_tph
     return ThermalAccumState(
         kettle_id=state.kettle_id,
         rule_version=state.rule_version,
@@ -62,6 +110,9 @@ def accumulate_report(
         accum_purity_weighted=new_purity_w,
         accum_feed_weight=new_weight,
         pending_lots=state.pending_lots + (report.calcine_lot,),
+        gap_cycles=0,
+        last_valid_feed_tph=previous_baseline,
+        current_feed_tph=report.total_feed_tph,
     )
 
 

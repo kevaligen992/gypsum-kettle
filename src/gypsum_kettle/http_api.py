@@ -5,10 +5,11 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from dataclasses import replace
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
-from gypsum_kettle.calcine_merge import CalcineMergeService, MergeCompatibilityError
+from gypsum_kettle.calcine_merge import CalcineMergeService, LotMismatchError, MergeCompatibilityError
 from gypsum_kettle.gypsum_bench import GypsumBenchService
 from gypsum_kettle.hydrate_norm import CalibrationVersionError, HydrateNormService
 from gypsum_kettle.kiln_registry import (
@@ -20,6 +21,7 @@ from gypsum_kettle.kiln_registry import (
 )
 from gypsum_kettle.phase_warden import PhaseWardenError, PhaseWardenService, StaleVersionRejectedError
 from gypsum_kettle.steam_scheduler import (
+    EarlyAdjustBlockedError,
     ScheduleConfig,
     StaleVersionAccumError,
     SteamScheduleError,
@@ -55,7 +57,9 @@ class KettleApiRouter:
         try:
             return self.registry.get_active_rule(kettle_id)
         except VersionNotFoundError:
-            return self.registry.register_rule_version(KilnRuleVersion(version_id="v1", kettle_id=kettle_id), activate=True)
+            return self.registry.register_rule_version(
+                KilnRuleVersion(version_id="v1", kettle_id=kettle_id), activate=True
+            )
 
     def close(self) -> None:
         self.registry.close()
@@ -87,11 +91,11 @@ class KettleApiRouter:
             if method == "POST" and path == "/api/kettles/reconcile":
                 return self._handle_reconcile(payload)
             return int(HTTPStatus.NOT_FOUND), {"error": "route_not_found", "path": path}
-        except (IdempotencyConflictError, OptimisticLockError, StaleVersionRejectedError, StaleVersionAccumError) as exc:
+        except (IdempotencyConflictError, OptimisticLockError, StaleVersionRejectedError, StaleVersionAccumError, EarlyAdjustBlockedError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": type(exc).__name__, "message": str(exc)}
         except VersionNotFoundError as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": type(exc).__name__, "message": str(exc)}
-        except (FeederWindowError, CalibrationVersionError, MergeCompatibilityError, SteamScheduleError, PhaseWardenError, ValueError) as exc:
+        except (FeederWindowError, CalibrationVersionError, MergeCompatibilityError, LotMismatchError, SteamScheduleError, PhaseWardenError, ValueError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": type(exc).__name__, "message": str(exc)}
 
     def _handle_post_batch(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -105,6 +109,12 @@ class KettleApiRouter:
         commit_key = payload.get("commit_key")
 
         readings = self.feeder.parse_raw_payload(raw_readings, default_version=rule_ver)
+        # The path-level kettle_id is authoritative; stamp it onto every reading so a payload
+        # that omits per-record kettle_id can never be attributed to another kettle's ledger.
+        readings = [
+            reading if reading.kettle_id == kettle_id else replace(reading, kettle_id=kettle_id)
+            for reading in readings
+        ]
         shards = self.feeder.build_microbatch_shards(readings, batch_size=batch_size, pad_to_batch_size=True)
         scale = self.norm.build_scale_from_rule(active_rule)
         report = self.merger.align_and_reduce_shards(shards, scale)

@@ -17,6 +17,7 @@ from gypsum_kettle.stucco_feeder.contracts import ChamberShard, KettleProbeReadi
 
 PURITY_QUANT = Decimal("0.00000001")
 WEIGHT_QUANT = Decimal("0.000001")
+STEAM_QUANT = Decimal("0.000001")
 SAFE_SCALE_FLOOR = 1e-6
 
 
@@ -115,6 +116,7 @@ def align_single_reading(
             hemihydrate_est_pct=Decimal("0"),
             anhydrite_pct=Decimal("0"),
             feed_weight=Decimal("0"),
+            steam_bar_est=Decimal("0"),
         )
 
     z_temp = _safe_zscore(reading.bed_temp_c, scale.temp_center_c, scale.temp_scale_c, scale.clamp_sigma)
@@ -122,6 +124,7 @@ def align_single_reading(
     z_water = _safe_zscore(reading.crystal_water_pct, scale.water_center_pct, scale.water_scale_pct, scale.clamp_sigma)
 
     anhydrite_clamped = min(max(reading.anhydrite_pct, 0.0), 100.0)
+    steam_clamped = max(reading.steam_bar, 0.0)
     temp_penalty = 1.15 * (1.0 - math.exp(-0.5 * z_temp * z_temp))
     air_penalty = 0.65 * (1.0 - math.exp(-0.5 * z_air * z_air))
     water_penalty = 2.40 * abs(z_water)
@@ -143,6 +146,7 @@ def align_single_reading(
         hemihydrate_est_pct=Decimal(f"{purity_float:.10f}").quantize(PURITY_QUANT, rounding=ROUND_HALF_EVEN),
         anhydrite_pct=Decimal(f"{anhydrite_clamped:.10f}").quantize(PURITY_QUANT, rounding=ROUND_HALF_EVEN),
         feed_weight=Decimal(f"{reading.feed_tph:.8f}").quantize(WEIGHT_QUANT, rounding=ROUND_HALF_EVEN),
+        steam_bar_est=Decimal(f"{steam_clamped:.8f}").quantize(STEAM_QUANT, rounding=ROUND_HALF_EVEN),
     )
 
 
