@@ -1,0 +1,11 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18606:18606"
+    environment:
+      - PYTHONPATH=/app/src
+      - GYPSUM_DB_PATH=/tmp/gypsum_kettle.db
+    restart: unless-stopped
